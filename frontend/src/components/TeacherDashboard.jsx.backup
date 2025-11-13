@@ -1,0 +1,771 @@
+import React, { useState, useEffect, useRef } from 'react';
+import axios from 'axios';
+
+export default function TeacherDashboard(){
+  const [form, setForm] = useState({teacherId:'', password:''});
+  const [logged, setLogged] = useState(false);
+  const [classId, setClassId] = useState('CLS1');
+  const [qrData, setQrData] = useState('');
+  const [isLoading, setIsLoading] = useState(false);
+  const [status, setStatus] = useState('');
+  const [autoGenerate, setAutoGenerate] = useState(false);
+  const [attendanceData, setAttendanceData] = useState([]);
+  const [attendanceCount, setAttendanceCount] = useState(0);
+  const [faceVerified, setFaceVerified] = useState(false);
+  const [lastUpdated, setLastUpdated] = useState(null);
+  const [currentStream, setCurrentStream] = useState(null);
+  const [facingMode, setFacingMode] = useState('user');
+  const [deviceCapabilities, setDeviceCapabilities] = useState({ canSwitch: false });
+  const [scheduledClasses, setScheduledClasses] = useState([]);
+  const [showSchedule, setShowSchedule] = useState(false);
+  const [currentTime, setCurrentTime] = useState('');
+  const videoRef = useRef(null);
+  const intervalRef = useRef(null);
+  const attendanceIntervalRef = useRef(null);
+
+  // Check camera capabilities
+  useEffect(() => {
+    const checkCameraCapabilities = async () => {
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const videoDevices = devices.filter(device => device.kind === 'videoinput');
+        setDeviceCapabilities({ 
+          canSwitch: videoDevices.length > 1,
+          deviceCount: videoDevices.length 
+        });
+      } catch (error) {
+        console.log('Camera enumeration not supported');
+      }
+    };
+    checkCameraCapabilities();
+  }, []);
+
+  const login = async () => {
+    if (!form.teacherId || !form.password) {
+      setStatus('Please enter both Teacher ID and Password');
+      return;
+    }
+    
+    try {
+      setIsLoading(true);
+      const res = await axios.post(`${import.meta.env.VITE_API_BASE_URL}/auth/login`, {
+        userId: form.teacherId,
+        password: form.password,
+        role: 'teacher'
+      });
+      
+      if (res.data.success) { 
+        setLogged(true); 
+        setStatus('Login successful! Please verify your face before generating QR codes');
+        startCamera();
+        setTimeout(fetchScheduledClasses, 500);
+      } else {
+        setStatus('Login failed: ' + res.data.error);
+      }
+    } catch (err) { 
+      setStatus('Login error: ' + err.message);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const startCamera = async () => {
+    try {
+      if (currentStream) {
+        currentStream.getTracks().forEach(track => track.stop());
+      }
+      
+      const constraints = {
+        video: {
+          facingMode: facingMode,
+          width: { ideal: 640 },
+          height: { ideal: 480 }
+        }
+      };
+      
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      videoRef.current.srcObject = stream;
+      setCurrentStream(stream);
+      setStatus(`Camera ready for face verification (${facingMode === 'user' ? 'Front' : 'Back'} camera)`);
+    } catch (error) {
+      setStatus('Camera access failed. Please check permissions');
+      console.error('Camera error:', error);
+    }
+  };
+
+  const switchCamera = async () => {
+    const newFacingMode = facingMode === 'user' ? 'environment' : 'user';
+    setFacingMode(newFacingMode);
+    if (logged) {
+      await startCamera();
+    }
+  };
+
+  const verifyFace = async () => {
+    try {
+      setIsLoading(true);
+      setStatus('Verifying face with AWS Rekognition...');
+      
+      const canvas = document.createElement('canvas');
+      canvas.width = videoRef.current.videoWidth;
+      canvas.height = videoRef.current.videoHeight;
+      canvas.getContext('2d').drawImage(videoRef.current, 0, 0, canvas.width, canvas.height);
+      const data = canvas.toDataURL('image/jpeg');
+      
+      const res = await axios.post(`${import.meta.env.VITE_API_BASE_URL}/auth/verify-face`, { 
+        userId: form.teacherId, 
+        imageBase64: data 
+      });
+      
+      if (res.data.success) { 
+        setFaceVerified(true);
+        setStatus('Face verified successfully! You can now generate QR codes');
+      } else {
+        setStatus('Face verification failed. Please try again');
+      }
+    } catch (err) { 
+      setStatus('Face verification error: ' + err.message);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const generateQR = async () => {
+    if (!faceVerified) {
+      setStatus('Please verify your face first before generating QR codes');
+      return;
+    }
+    
+    try {
+      setIsLoading(true);
+      const res = await axios.post(`${import.meta.env.VITE_API_BASE_URL}/teacher/generate-qr`, { 
+        teacherId: form.teacherId, 
+        classId 
+      });
+      
+      if (res.data.success) { 
+        setQrData(res.data.qrData); 
+        setStatus('QR Code generated successfully');
+      } else {
+        setStatus('QR generation failed: ' + res.data.error);
+      }
+    } catch (err) { 
+      setStatus('QR generation error: ' + err.message);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const toggleAutoGenerate = () => {
+    if (autoGenerate) {
+      clearInterval(intervalRef.current);
+      setAutoGenerate(false);
+      setStatus('Auto-generation stopped');
+    } else {
+      setAutoGenerate(true);
+      intervalRef.current = setInterval(generateQR, 5000);
+      setStatus('Auto-generating QR codes every 5 seconds...');
+    }
+  };
+
+  const getAttendance = async () => {
+    try {
+      setIsLoading(true);
+      setStatus('Fetching live attendance data from AWS DynamoDB...');
+      
+      const res = await axios.get(`${import.meta.env.VITE_API_BASE_URL}/teacher/attendance/${classId}`);
+      
+      if (res.data.success) {
+        const sortedData = res.data.attendance.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
+        setAttendanceData(sortedData);
+        setAttendanceCount(sortedData.length);
+        setLastUpdated(new Date().toLocaleString());
+        setStatus(`Found ${sortedData.length} attendance records`);
+      } else {
+        setStatus('Failed to fetch attendance data from AWS');
+      }
+    } catch (err) { 
+      if (err.response?.status === 500) {
+        setStatus('AWS DynamoDB Error: ' + (err?.response?.data?.error || 'Database service unavailable'));
+      } else {
+        setStatus('Attendance fetch error: ' + err.message);
+      }
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const startAutoRefresh = () => {
+    attendanceIntervalRef.current = setInterval(getAttendance, 10000);
+    setStatus('Auto-refreshing attendance data every 10 seconds...');
+  };
+
+  const fetchScheduledClasses = async () => {
+    if (!form.teacherId) return;
+    
+    try {
+      const res = await axios.get(`${import.meta.env.VITE_API_BASE_URL}/teacher/classes/${form.teacherId}`);
+      
+      if (res.data.success) {
+        setScheduledClasses(res.data.classes);
+        setCurrentTime(res.data.currentTime);
+      } else {
+        console.error('Failed to fetch scheduled classes:', res.data.error);
+      }
+    } catch (error) {
+      console.error('Error fetching scheduled classes:', error);
+    }
+  };
+
+  const handleClassSelect = (selectedClassId) => {
+    setClassId(selectedClassId);
+    setShowSchedule(false);
+    setStatus(`Selected class: ${selectedClassId}`);
+  };
+
+  const formatTime = (time) => {
+    const [hours, minutes] = time.split(':');
+    const hour = parseInt(hours);
+    const ampm = hour >= 12 ? 'PM' : 'AM';
+    const displayHour = hour % 12 || 12;
+    return `${displayHour}:${minutes} ${ampm}`;
+  };
+
+  const stopAutoRefresh = () => {
+    if (attendanceIntervalRef.current) {
+      clearInterval(attendanceIntervalRef.current);
+      attendanceIntervalRef.current = null;
+      setStatus('Auto-refresh stopped');
+    }
+  };
+
+  const formatTimestamp = (timestamp) => {
+    return new Date(timestamp).toLocaleString('en-US', {
+      weekday: 'short',
+      year: 'numeric',
+      month: 'short', 
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit'
+    });
+  };
+
+  const logout = () => {
+    if (autoGenerate) {
+      clearInterval(intervalRef.current);
+    }
+    if (attendanceIntervalRef.current) {
+      clearInterval(attendanceIntervalRef.current);
+    }
+    if (currentStream) {
+      currentStream.getTracks().forEach(track => track.stop());
+    }
+    setLogged(false);
+    setFaceVerified(false);
+    setQrData('');
+    setStatus('');
+    setAttendanceData([]);
+    setAttendanceCount(0);
+    setForm({teacherId:'', password:''});
+  };
+
+  useEffect(() => {
+    if (logged && faceVerified) {
+      getAttendance();
+    }
+  }, [classId, logged, faceVerified]);
+
+  useEffect(() => {
+    return () => {
+      if (currentStream) {
+        currentStream.getTracks().forEach(track => track.stop());
+      }
+      if (intervalRef.current) {
+        clearInterval(intervalRef.current);
+      }
+      if (attendanceIntervalRef.current) {
+        clearInterval(attendanceIntervalRef.current);
+      }
+    };
+  }, [currentStream]);
+
+  return (
+    <div className="modern-component-container">
+      {/* Floating background elements */}
+      <div className="floating-elements">
+        <div className="floating-shape shape-1"></div>
+        <div className="floating-shape shape-2"></div>
+        <div className="floating-shape shape-3"></div>
+      </div>
+
+      {/* Modern header */}
+      <div className="modern-header">
+        <div className="header-content">
+          <div className="header-icon">
+            <span className="icon-emoji">👨‍🏫</span>
+          </div>
+          <h1 className="gradient-text-primary">Teacher Dashboard</h1>
+          <p className="header-description">Advanced Attendance Management System</p>
+        </div>
+      </div>
+      
+      {!logged && (
+        <div className="modern-card slideInUp">
+          <div className="card-glow"></div>
+          <div className="modern-card-header">
+            <div className="header-icon-small">🔐</div>
+            <h3 className="card-title-modern">Teacher Authentication</h3>
+            <p className="card-subtitle">Access your dashboard with secure credentials</p>
+          </div>
+          
+          <div className="modern-card-content">
+            <div className="modern-form-group">
+              <label className="modern-label">
+                <span className="label-icon">👨‍🏫</span>
+                Teacher ID
+              </label>
+              <div className="input-wrapper">
+                <input
+                  className="modern-input"
+                  placeholder="Enter your teacher ID" 
+                  value={form.teacherId}
+                  onChange={e => setForm({...form, teacherId: e.target.value})} 
+                />
+                <div className="input-effect"></div>
+              </div>
+            </div>
+            
+            <div className="modern-form-group">
+              <label className="modern-label">
+                <span className="label-icon">🔒</span>
+                Password
+              </label>
+              <div className="input-wrapper">
+                <input 
+                  className="modern-input"
+                  placeholder="Enter your password"
+                  type="password" 
+                  value={form.password}
+                  onChange={e => setForm({...form, password: e.target.value})} 
+                />
+                <div className="input-effect"></div>
+              </div>
+            </div>
+            
+            <button 
+              className="modern-btn-primary full-width"
+              onClick={login}
+              disabled={isLoading}
+            >
+              <span className="btn-content">
+                {isLoading ? (
+                  <>
+                    <span className="loading-spinner"></span>
+                    Authenticating...
+                  </>
+                ) : (
+                  <>
+                    <span className="btn-icon">🚀</span>
+                    Access Dashboard
+                  </>
+                )}
+              </span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {logged && !faceVerified && (
+        <div className="modern-card slideInUp">
+          <div className="card-glow"></div>
+          <div className="modern-card-header">
+            <div className="header-icon-small">👤</div>
+            <h3 className="card-title-modern">Biometric Verification</h3>
+            <p className="card-subtitle">AWS Rekognition identity confirmation required</p>
+          </div>
+          
+          <div className="modern-card-content">
+            <div className="video-container-modern">
+              <div className="video-frame">
+                <video 
+                  ref={videoRef} 
+                  autoPlay 
+                  playsInline 
+                  className="modern-video"
+                />
+                <div className="video-overlay">
+                  <div className="face-detection-frame"></div>
+                </div>
+              </div>
+              
+              <div className="camera-status-modern">
+                <div className="status-indicator-group">
+                  <span className="status-dot pulse-glow"></span>
+                  <span className="status-text">
+                    {facingMode === 'user' ? '📷 Front Camera' : '📹 Back Camera'} Active
+                  </span>
+                </div>
+              </div>
+            </div>
+            
+            <div className="modern-button-group">
+              <button 
+                className="modern-btn-primary"
+                onClick={verifyFace}
+                disabled={isLoading}
+              >
+                <span className="btn-content">
+                  {isLoading ? (
+                    <>
+                      <span className="loading-spinner"></span>
+                      Verifying with AWS...
+                    </>
+                  ) : (
+                    <>
+                      <span className="btn-icon">🔍</span>
+                      Verify Identity
+                    </>
+                  )}
+                </span>
+              </button>
+              
+              {deviceCapabilities.canSwitch && (
+                <button 
+                  className="modern-btn-secondary"
+                  onClick={switchCamera}
+                  disabled={isLoading}
+                >
+                  <span className="btn-content">
+                    <span className="btn-icon">🔄</span>
+                    Switch Camera
+                  </span>
+                </button>
+              )}
+              
+              <button 
+                className="modern-btn-outline"
+                onClick={logout}
+              >
+                <span className="btn-content">
+                  <span className="btn-icon">🚪</span>
+                  Logout
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {logged && faceVerified && (
+        <div className="modern-dashboard-grid">
+          {/* Class Selection Card */}
+          <div className="modern-card slideInUp">
+            <div className="card-glow"></div>
+            <div className="modern-card-header">
+              <div className="header-icon-small">📚</div>
+              <h3 className="card-title-modern">Class Management</h3>
+              <p className="card-subtitle">Select and manage your class sessions</p>
+            </div>
+            
+            <div className="modern-card-content">
+              <div className="modern-form-group">
+                <label className="modern-label">
+                  <span className="label-icon">🏫</span>
+                  Current Class ID
+                </label>
+                <div className="class-selector-modern">
+                  <div className="input-wrapper">
+                    <input 
+                      className="modern-input" 
+                      value={classId} 
+                      onChange={e => setClassId(e.target.value)}
+                      placeholder="Enter class ID"
+                    />
+                    <div className="input-effect"></div>
+                  </div>
+                  <button 
+                    className="modern-btn-secondary compact"
+                    onClick={() => setShowSchedule(!showSchedule)}
+                  >
+                    <span className="btn-content">
+                      <span className="btn-icon">📅</span>
+                      {showSchedule ? 'Hide' : 'Schedule'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+              
+              {showSchedule && scheduledClasses.length > 0 && (
+                <div className="modern-schedule-dropdown">
+                  <div className="schedule-header-modern">
+                    <div className="header-content">
+                      <h4>📅 Today's Classes</h4>
+                      <span className="current-time">{currentTime}</span>
+                    </div>
+                  </div>
+                  
+                  <div className="schedule-list">
+                    {scheduledClasses.map((cls, index) => (
+                      <div 
+                        key={cls.timetableId}
+                        className={`modern-schedule-item ${cls.classId === classId ? 'selected' : ''}`}
+                        onClick={() => handleClassSelect(cls.classId)}
+                      >
+                        <div className="schedule-content">
+                          <div className="class-info">
+                            <h5 className="class-name">{cls.className}</h5>
+                            <p className="class-subject">{cls.subject}</p>
+                          </div>
+                          <div className="class-timing">
+                            <span className="time-range">
+                              {formatTime(cls.startTime)} - {formatTime(cls.endTime)}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="schedule-status">
+                          {cls.canTakeAttendance && (
+                            <span className="modern-badge success">🟢 Active Now</span>
+                          )}
+                          {cls.isUpcoming && (
+                            <span className="modern-badge warning">🟡 Upcoming</span>
+                          )}
+                          {cls.isCompleted && (
+                            <span className="modern-badge secondary">⚪ Completed</span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* QR Code Generation Card */}
+          <div className="modern-card slideInUp">
+            <div className="card-glow"></div>
+            <div className="modern-card-header">
+              <div className="header-icon-small">📱</div>
+              <h3 className="card-title-modern">QR Code Generator</h3>
+              <p className="card-subtitle">Generate attendance QR codes for students</p>
+            </div>
+            
+            <div className="modern-card-content">
+              <div className="modern-button-group vertical">
+                <button 
+                  className="modern-btn-primary"
+                  onClick={generateQR}
+                  disabled={isLoading}
+                >
+                  <span className="btn-content">
+                    {isLoading ? (
+                      <>
+                        <span className="loading-spinner"></span>
+                        Generating...
+                      </>
+                    ) : (
+                      <>
+                        <span className="btn-icon">🎯</span>
+                        Generate QR Code
+                      </>
+                    )}
+                  </span>
+                </button>
+                
+                <button 
+                  className={`modern-btn-${autoGenerate ? 'error' : 'success'}`}
+                  onClick={toggleAutoGenerate}
+                  disabled={isLoading}
+                >
+                  <span className="btn-content">
+                    <span className="btn-icon">{autoGenerate ? '⏹️' : '🔄'}</span>
+                    {autoGenerate ? 'Stop Auto-Generate' : 'Auto-Generate (5s)'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* QR Code Display */}
+          {qrData && (
+            <div className="modern-card slideInUp qr-display-card">
+              <div className="card-glow qr-glow"></div>
+              <div className="modern-card-header">
+                <div className="header-icon-small">📱</div>
+                <h3 className="card-title-modern">Active QR Code</h3>
+                <p className="card-subtitle">Students scan this code to mark attendance</p>
+              </div>
+              
+              <div className="modern-card-content text-center">
+                <div className="qr-display-container">
+                  <div className="qr-frame">
+                    <img src={qrData} className="qr-image-modern" alt="Attendance QR Code" />
+                    <div className="qr-scanner-effect"></div>
+                  </div>
+                  
+                  <div className="qr-info-modern">
+                    <div className="info-grid">
+                      <div className="info-item">
+                        <span className="info-label">🏫 Class</span>
+                        <span className="info-value">{classId}</span>
+                      </div>
+                      <div className="info-item">
+                        <span className="info-label">👨‍🏫 Teacher</span>
+                        <span className="info-value">{form.teacherId}</span>
+                      </div>
+                    </div>
+                    
+                    {autoGenerate && (
+                      <div className="auto-generate-indicator">
+                        <span className="pulse-dot"></span>
+                        <span className="indicator-text">Auto-refreshing every 5 seconds</span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Attendance Records */}
+          <div className="modern-card slideInUp full-width">
+            <div className="card-glow"></div>
+            <div className="modern-card-header">
+              <div className="header-icon-small">📊</div>
+              <h3 className="card-title-modern">Live Attendance Records</h3>
+              <p className="card-subtitle">Real-time AWS DynamoDB attendance tracking</p>
+            </div>
+            
+            <div className="modern-card-content">
+              <div className="attendance-controls-modern">
+                <button 
+                  className="modern-btn-primary"
+                  onClick={getAttendance}
+                  disabled={isLoading}
+                >
+                  <span className="btn-content">
+                    {isLoading ? (
+                      <>
+                        <span className="loading-spinner"></span>
+                        Loading...
+                      </>
+                    ) : (
+                      <>
+                        <span className="btn-icon">🔄</span>
+                        Refresh Data
+                      </>
+                    )}
+                  </span>
+                </button>
+                
+                <button 
+                  className="modern-btn-success"
+                  onClick={startAutoRefresh}
+                >
+                  <span className="btn-content">
+                    <span className="btn-icon">⚡</span>
+                    Auto-Refresh (10s)
+                  </span>
+                </button>
+                
+                <button 
+                  className="modern-btn-outline"
+                  onClick={stopAutoRefresh}
+                >
+                  <span className="btn-content">
+                    <span className="btn-icon">⏹️</span>
+                    Stop Auto-Refresh
+                  </span>
+                </button>
+              </div>
+
+              {attendanceData.length > 0 && (
+                <div className="attendance-summary-modern">
+                  <div className="summary-grid">
+                    <div className="stat-card">
+                      <div className="stat-icon">👥</div>
+                      <div className="stat-content">
+                        <span className="stat-value">{attendanceCount}</span>
+                        <span className="stat-label">Students Present</span>
+                      </div>
+                    </div>
+                    
+                    <div className="stat-card">
+                      <div className="stat-icon">⏰</div>
+                      <div className="stat-content">
+                        <span className="stat-value">{lastUpdated}</span>
+                        <span className="stat-label">Last Updated</span>
+                      </div>
+                    </div>
+                  </div>
+                  
+                  <div className="modern-table-container">
+                    <table className="modern-table">
+                      <thead>
+                        <tr>
+                          <th>👤 Student ID</th>
+                          <th>⏰ Timestamp</th>
+                          <th>✅ Status</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {attendanceData.map((record, index) => (
+                          <tr key={index} className="table-row-animation" style={{'--animation-delay': `${index * 0.1}s`}}>
+                            <td className="student-id">{record.studentId}</td>
+                            <td className="timestamp">{formatTimestamp(record.timestamp)}</td>
+                            <td>
+                              <span className="modern-badge success">
+                                ✅ Present
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Logout Card */}
+          <div className="modern-card slideInUp">
+            <div className="modern-card-content">
+              <button 
+                className="modern-btn-outline full-width"
+                onClick={logout}
+              >
+                <span className="btn-content">
+                  <span className="btn-icon">🚪</span>
+                  Logout
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {status && (
+        <div className={`modern-alert ${
+          status.includes('successful') || status.includes('verified') || status.includes('Found') 
+            ? 'alert-success' 
+            : status.includes('failed') || status.includes('error') || status.includes('Error')
+            ? 'alert-error' 
+            : 'alert-info'
+        }`}>
+          <div className="alert-content">
+            <div className="alert-icon">
+              {status.includes('successful') || status.includes('verified') || status.includes('Found') 
+                ? '✅' 
+                : status.includes('failed') || status.includes('error') || status.includes('Error')
+                ? '❌' 
+                : 'ℹ️'}
+            </div>
+            <div className="alert-text">{status}</div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

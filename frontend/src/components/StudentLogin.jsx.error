@@ -1,0 +1,664 @@
+import React, { useRef, useState, useEffect } from 'react';
+import axios from 'axios';
+import QrReader from 'react-qr-reader';
+import StudentSchedule from './StudentSchedule';
+
+export default function StudentLogin(){
+  const [form, setForm] = useState({userId:'', password:''});
+  const [logged, setLogged] = useState(null);
+  const videoRef = useRef(null);
+  const [step, setStep] = useState('login');
+  const [status, setStatus] = useState('');
+  const [sessionId, setSessionId] = useState('');
+  const [isLoading, setIsLoading] = useState(false);
+  const [currentStream, setCurrentStream] = useState(null);
+  const [facingMode, setFacingMode] = useState('environment'); // Default to back camera
+  const [deviceCapabilities, setDeviceCapabilities] = useState({ canSwitch: false });
+  const [attendanceMarked, setAttendanceMarked] = useState(false);
+  const [qrScanActive, setQrScanActive] = useState(false);
+  const [showSchedule, setShowSchedule] = useState(false);
+
+  // Check camera capabilities and mobile device
+  useEffect(() => {
+    const checkCameraCapabilities = async () => {
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const videoDevices = devices.filter(device => device.kind === 'videoinput');
+        const isMobile = /Android|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
+        
+        setDeviceCapabilities({ 
+          canSwitch: videoDevices.length > 1,
+          deviceCount: videoDevices.length,
+          isMobile
+        });
+
+        // Auto-set back camera for mobile devices
+        if (isMobile && videoDevices.length > 1) {
+          setFacingMode('environment');
+        }
+      } catch (error) {
+        console.log('Camera enumeration not supported');
+      }
+    };
+    checkCameraCapabilities();
+  }, []);
+
+  // Cleanup camera stream on unmount  
+  useEffect(() => {
+    return () => {
+      if (currentStream) {
+        currentStream.getTracks().forEach(track => track.stop());
+      }
+    };
+  }, [currentStream]);
+
+  const handleLogin = async () => {
+    if (!form.userId || !form.password) {
+      setStatus('Please enter both User ID and Password');
+      return;
+    }
+    
+    try {
+      setIsLoading(true);
+      const res = await axios.post(`${import.meta.env.VITE_API_BASE_URL}/auth/login`, {
+        ...form, 
+        role: 'student'
+      });
+      
+      if (res.data.success) { 
+        setLogged(res.data); 
+        setStep('face'); 
+        setStatus('Login successful! Now verify your face');
+        startCamera(); 
+      } else {
+        setStatus('Login failed: ' + res.data.error);
+      }
+    } catch (err) { 
+      setStatus('Login error: ' + err.message);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const startCamera = async () => {
+    try {
+      // Stop existing stream if any
+      if (currentStream) {
+        currentStream.getTracks().forEach(track => track.stop());
+      }
+      
+      const constraints = {
+        video: {
+          facingMode: facingMode,
+          width: { ideal: 640 },
+          height: { ideal: 480 }
+        }
+      };
+      
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      videoRef.current.srcObject = stream;
+      setCurrentStream(stream);
+      setStatus(`Camera ready (${facingMode === 'user' ? 'Front' : 'Back'} camera)`);
+    } catch (error) {
+      setStatus('Camera access failed. Please check permissions');
+      console.error('Camera error:', error);
+    }
+  };
+
+  const switchCamera = async () => {
+    const newFacingMode = facingMode === 'user' ? 'environment' : 'user';
+    setFacingMode(newFacingMode);
+    if (step === 'face') {
+      await startCamera();
+    }
+  };
+
+  const captureAndVerify = async () => {
+    try {
+      setIsLoading(true);
+      setStatus('Comparing with AWS Rekognition face database...');
+      
+      const canvas = document.createElement('canvas');
+      canvas.width = videoRef.current.videoWidth;
+      canvas.height = videoRef.current.videoHeight;
+      canvas.getContext('2d').drawImage(videoRef.current, 0, 0, canvas.width, canvas.height);
+      const data = canvas.toDataURL('image/jpeg');
+      
+      const res = await axios.post(`${import.meta.env.VITE_API_BASE_URL}/auth/verify-face`, { 
+        userId: form.userId, 
+        imageBase64: data 
+      });
+      
+      if (res.data.success) { 
+        setStatus('Face verified successfully! Now scan the QR code'); 
+        setStep('qr'); 
+      } else {
+        setStatus('Face verification failed. AWS Rekognition could not match your face. Please try again');
+      }
+    } catch (err) { 
+      if (err.response?.status === 500) {
+        setStatus('AWS Rekognition Error: ' + (err?.response?.data?.error || 'Service unavailable'));
+      } else {
+        setStatus('Face verification error: ' + err.message);
+      }
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleScan = async (data) => {
+    if (!data) return;
+    setSessionId(data);
+    
+    try {
+      setIsLoading(true);
+      setStatus('Marking attendance in DynamoDB...');
+      
+      const res = await axios.post(`${import.meta.env.VITE_API_BASE_URL}/attendance/mark`, { 
+        userId: form.userId, 
+        sessionId: data 
+      });
+      
+      if (res.data.success) {
+        setStatus('Attendance marked successfully in AWS DynamoDB! You\'re all set');
+        setAttendanceMarked(true);
+      } else {
+        setStatus('Attendance marking failed: ' + res.data.error);
+      }
+    } catch (err) { 
+      if (err.response?.status === 500) {
+        setStatus('AWS DynamoDB Error: ' + (err?.response?.data?.error || 'Database unavailable'));
+      } else {
+        setStatus('Attendance marking error: ' + err.message);
+      }
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const resetProcess = () => {
+    setStep('login');
+    setLogged(null);
+    setStatus('');
+    setSessionId('');
+    setForm({userId:'', password:''});
+    setAttendanceMarked(false);
+  };
+
+  return (
+    <div className="modern-component-container">
+      {/* Floating background elements */}
+      <div className="floating-elements">
+        <div className="floating-shape shape-1"></div>
+        <div className="floating-shape shape-2"></div>
+        <div className="floating-shape shape-3"></div>
+      </div>
+
+      {/* Modern header */}
+      <div className="modern-header">
+        <div className="header-content">
+          <div className="header-icon">
+            <span className="icon-emoji">🎓</span>
+          </div>
+          <h1 className="gradient-text-primary">Student Portal</h1>
+          <p className="header-description">Secure Face Recognition Attendance System</p>
+        </div>
+      </div>
+      
+      {/* Modern Step Indicator */}
+      <div className="modern-progress-container">
+        <div className="progress-header">
+          <h3 className="progress-title">Attendance Process</h3>
+          <div className="progress-status">
+            <span className="status-dot pulse-glow"></span>
+            <span className="status-text">
+              {step === 'login' ? 'Authentication Required' : 
+               step === 'face' ? 'Biometric Verification' : 
+               step === 'qr' ? 'Session Scanning' : 'Complete'}
+            </span>
+          </div>
+        </div>
+        <div className="modern-steps">
+          <div className={`modern-step ${step === 'login' ? 'active' : logged ? 'completed' : 'pending'}`}>
+            <div className="step-circle">
+              <span className="step-icon">{logged ? '✓' : '🔐'}</span>
+            </div>
+            <div className="step-content">
+              <h4 className="step-title">Authentication</h4>
+              <p className="step-description">Secure login verification</p>
+            </div>
+          </div>
+          
+          <div className="step-connector">
+            <div className={`connector-line ${logged ? 'active' : ''}`}></div>
+          </div>
+          
+          <div className={`modern-step ${step === 'face' ? 'active' : attendanceMarked ? 'completed' : 'pending'}`}>
+            <div className="step-circle">
+              <span className="step-icon">{attendanceMarked ? '✓' : '👤'}</span>
+            </div>
+            <div className="step-content">
+              <h4 className="step-title">Face Recognition</h4>
+              <p className="step-description">AWS Rekognition verify</p>
+            </div>
+          </div>
+          
+          <div className="step-connector">
+            <div className={`connector-line ${step === 'qr' || attendanceMarked ? 'active' : ''}`}></div>
+          </div>
+          
+          <div className={`modern-step ${step === 'qr' ? 'active' : attendanceMarked ? 'completed' : 'pending'}`}>
+            <div className="step-circle">
+              <span className="step-icon">{attendanceMarked ? '✓' : '📱'}</span>
+            </div>
+            <div className="step-content">
+              <h4 className="step-title">QR Scan</h4>
+              <p className="step-description">Session attendance</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {step === 'login' && (
+        <div className="modern-card slideInUp">
+          <div className="card-glow"></div>
+          <div className="modern-card-header">
+            <div className="header-icon-small">🔐</div>
+            <h3 className="card-title-modern">Student Authentication</h3>
+            <p className="card-subtitle">Enter your credentials to access the attendance system</p>
+          </div>
+          
+          <div className="modern-card-content">
+            <div className="modern-form-group">
+              <label className="modern-label">
+                <span className="label-icon">👤</span>
+                Student ID
+              </label>
+              <div className="input-wrapper">
+                <input 
+                  className="modern-input"
+                  placeholder="Enter your student ID" 
+                  value={form.userId}
+                  type="text"
+                  onChange={e => setForm({...form, userId: e.target.value})} 
+                />
+                <div className="input-effect"></div>
+              </div>
+            </div>
+            
+            <div className="modern-form-group">
+              <label className="modern-label">
+                <span className="label-icon">🔒</span>
+                Password
+              </label>
+              <div className="input-wrapper">
+                <input 
+                  className="modern-input"
+                  placeholder="Enter your password" 
+                  type="password" 
+                  value={form.password}
+                  onChange={e => setForm({...form, password: e.target.value})} 
+                />
+                <div className="input-effect"></div>
+              </div>
+            </div>
+            
+            <button 
+              className="modern-btn-primary full-width"
+              onClick={handleLogin}
+              disabled={isLoading}
+            >
+              <span className="btn-content">
+                {isLoading ? (
+                  <>
+                    <span className="loading-spinner"></span>
+                    Authenticating...
+                  </>
+                ) : (
+                  <>
+                    <span className="btn-icon">🚀</span>
+                    Secure Login
+                  </>
+                )}
+              </span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {step === 'face' && (
+        <div className="modern-card slideInUp">
+          <div className="card-glow"></div>
+          <div className="modern-card-header">
+            <div className="header-icon-small">👤</div>
+            <h3 className="card-title-modern">Biometric Verification</h3>
+            <p className="card-subtitle">AWS Rekognition face authentication</p>
+          </div>
+          
+          <div className="modern-card-content">
+            <div className="video-container-modern">
+              <div className="video-frame">
+                <video 
+                  ref={videoRef} 
+                  autoPlay 
+                  playsInline 
+                  width="320" 
+                  height="240"
+                  className="modern-video"
+                />
+                <div className="video-overlay">
+                  <div className="face-detection-frame"></div>
+                  <div className="detection-corners">
+                    <div className="corner top-left"></div>
+                    <div className="corner top-right"></div>
+                    <div className="corner bottom-left"></div>
+                    <div className="corner bottom-right"></div>
+                  </div>
+                </div>
+              </div>
+              
+              <div className="camera-controls">
+                {deviceCapabilities.canSwitch && (
+                  <button 
+                    className="modern-btn-outline camera-switch"
+                    onClick={switchCamera}
+                    title={`Switch to ${facingMode === 'user' ? 'Back' : 'Front'} Camera`}
+                  >
+                    <span className="btn-content">
+                      <span className="btn-icon">📱</span>
+                      {facingMode === 'user' ? 'Use Back Camera' : 'Use Front Camera'}
+                    </span>
+                  </button>
+                )}
+                <div className="camera-info">
+                  <span className="camera-status">
+                    📷 {facingMode === 'user' ? 'Front Camera' : 'Back Camera'} Active
+                  </span>
+                  {deviceCapabilities.isMobile && (
+                    <span className="mobile-tip">
+                      💡 Back camera recommended for better quality
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+            
+            <div className="action-buttons-container">
+              <button 
+                className="modern-btn-secondary"
+                onClick={startCamera}
+                disabled={isLoading}
+              >
+                <span className="btn-content">
+                  <span className="btn-icon">📹</span>
+                  Start Camera
+                </span>
+              </button>
+              
+              <button 
+                className="modern-btn-primary"
+                onClick={captureAndVerify}
+                disabled={isLoading}
+              >
+                <span className="btn-content">
+                  {isLoading ? (
+                    <>
+                      <span className="loading-spinner"></span>
+                      Verifying...
+                    </>
+                  ) : (
+                    <>
+                      <span className="btn-icon">🔍</span>
+                      Verify Face
+                    </>
+                  )}
+                </span>
+              </button>
+            </div>
+          </div>
+              </div>
+              
+              <div className="camera-status-modern">
+                <div className="status-indicator-group">
+                  <span className="status-dot pulse-glow"></span>
+                  <span className="status-text">
+                    {facingMode === 'user' ? '📷 Front Camera' : '📹 Back Camera'} Active
+                  </span>
+                </div>
+              </div>
+            </div>
+            
+            <div className="modern-button-group">
+              <button 
+                className="modern-btn-primary"
+                onClick={captureAndVerify}
+                disabled={isLoading}
+              >
+                <span className="btn-content">
+                  {isLoading ? (
+                    <>
+                      <span className="loading-spinner"></span>
+                      Verifying with AWS...
+                    </>
+                  ) : (
+                    <>
+                      <span className="btn-icon">📸</span>
+                      Capture & Verify
+                    </>
+                  )}
+                </span>
+              </button>
+              
+              {deviceCapabilities.canSwitch && (
+                <button 
+                  className="modern-btn-secondary"
+                  onClick={switchCamera}
+                  disabled={isLoading}
+                  title="Switch between front and back camera"
+                >
+                  <span className="btn-content">
+                    <span className="btn-icon">🔄</span>
+                    Switch Camera
+                  </span>
+                </button>
+              )}
+              
+              <button 
+                className="modern-btn-outline"
+                onClick={resetProcess}
+              >
+                <span className="btn-content">
+                  <span className="btn-icon">↩️</span>
+                  Back to Login
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {step === 'qr' && (
+        <div className="modern-card slideInUp">
+          <div className="card-glow"></div>
+          <div className="modern-card-header">
+            <div className="header-icon-small">📱</div>
+            <h3 className="card-title-modern">Smart QR Scanner</h3>
+            <p className="card-subtitle">Mobile-optimized attendance scanning</p>
+          </div>
+          
+          <div className="modern-card-content">
+            <div className="qr-scanner-modern">
+              <div className="scanner-instructions">
+                <div className="instruction-item">
+                  <span className="instruction-icon">📸</span>
+                  <span className="instruction-text">
+                    {deviceCapabilities.isMobile ? 'Use back camera for best results' : 'Position QR code within frame'}
+                  </span>
+                </div>
+                <div className="instruction-item">
+                  <span className="instruction-icon">🎯</span>
+                  <span className="instruction-text">Hold steady for automatic scanning</span>
+                </div>
+              </div>
+              
+              <div className="qr-scanner-container">
+                <div className="scanner-frame">
+                  <QrReader 
+                    delay={300} 
+                    onError={err => setStatus('QR Scanner error: ' + err.message)}
+                    onScan={handleScan} 
+                    style={{width: '100%', maxWidth: '100%'}}
+                    facingMode={facingMode}
+                    constraints={{
+                      video: {
+                        facingMode: facingMode,
+                        width: { ideal: 1280 },
+                        height: { ideal: 720 }
+                      }
+                    }}
+                  />
+                  <div className="scanner-overlay">
+                    <div className="scanner-target">
+                      <div className="target-corners">
+                        <div className="corner tl"></div>
+                        <div className="corner tr"></div>
+                        <div className="corner bl"></div>
+                        <div className="corner br"></div>
+                      </div>
+                      <div className="scanning-line"></div>
+                    </div>
+                    <div className="scanner-instructions-overlay">
+                      <p>Align QR code within the frame</p>
+                    </div>
+                  </div>
+                </div>
+                
+                <div className="camera-controls-modern">
+                  <div className="camera-status">
+                    <div className="status-indicator">
+                      <span className="status-dot scanning"></span>
+                      <span className="status-text">
+                        📱 {facingMode === 'environment' ? 'Back Camera' : 'Front Camera'} • Scanning Active
+                      </span>
+                    </div>
+                  </div>
+                  
+                  {deviceCapabilities.canSwitch && (
+                    <button 
+                      className="camera-switch-btn"
+                      onClick={switchCamera}
+                      disabled={isLoading}
+                      title="Switch camera for better scanning"
+                    >
+                      <span className="btn-icon">🔄</span>
+                      <span className="btn-text">
+                        Switch to {facingMode === 'environment' ? 'Front' : 'Back'} Camera
+                      </span>
+                    </button>
+                  )}
+                </div>
+                
+                {deviceCapabilities.isMobile && (
+                  <div className="mobile-tips">
+                    <div className="tip-item">
+                      <span className="tip-icon">💡</span>
+                      <span className="tip-text">Tap to focus if QR code is blurry</span>
+                    </div>
+                    <div className="tip-item">
+                      <span className="tip-icon">🔦</span>
+                      <span className="tip-text">Ensure good lighting for accurate scanning</span>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+            
+            <div className="action-buttons-modern">
+              <button 
+                className="modern-btn-outline wide"
+                onClick={() => setShowSchedule(!showSchedule)}
+              >
+                <span className="btn-content">
+                  <span className="btn-icon">📅</span>
+                  {showSchedule ? 'Hide Schedule' : 'View My Schedule'}
+                </span>
+              </button>
+              
+              <button 
+                className="modern-btn-secondary wide"
+                onClick={resetProcess}
+              >
+                <span className="btn-content">
+                  <span className="btn-icon">🔄</span>
+                  Start Over
+                </span>
+              </button>
+            </div>
+            
+            {showSchedule && (
+              <div className="schedule-container modern-schedule">
+                <StudentSchedule userId={form.userId} />
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Show Student Schedule after successful attendance */}
+      {attendanceMarked && (
+        <div className="modern-card slideInUp success-card">
+          <div className="card-glow success-glow"></div>
+          <div className="modern-card-header">
+            <div className="header-icon-small success-icon">✅</div>
+            <h3 className="card-title-modern success-title">Attendance Confirmed!</h3>
+            <p className="card-subtitle">Your attendance has been successfully recorded</p>
+          </div>
+          
+          <div className="modern-card-content">
+            <div className="success-animation">
+              <div className="checkmark-circle">
+                <div className="checkmark"></div>
+              </div>
+            </div>
+            
+            <StudentSchedule userId={form.userId} />
+            
+            <div className="modern-card-footer">
+              <button 
+                className="modern-btn-outline full-width"
+                onClick={resetProcess}
+              >
+                <span className="btn-content">
+                  <span className="btn-icon">📚</span>
+                  Mark Attendance for Another Class
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Status Alert */}
+      {status && (
+        <div className={`modern-alert ${
+          status.includes('successful') || status.includes('verified') || status.includes('set') 
+            ? 'alert-success' 
+            : status.includes('failed') || status.includes('error') || status.includes('Error')
+            ? 'alert-error' 
+            : 'alert-info'
+        }`}>
+          <div className="alert-content">
+            <div className="alert-icon">
+              {status.includes('successful') || status.includes('verified') || status.includes('set') 
+                ? '✅' 
+                : status.includes('failed') || status.includes('error') || status.includes('Error')
+                ? '❌' 
+                : 'ℹ️'}
+            </div>
+            <div className="alert-text">{status}</div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
